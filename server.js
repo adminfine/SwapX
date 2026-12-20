@@ -1,325 +1,144 @@
-import express from "express";
-import admin from "firebase-admin";
-import { ethers } from "ethers";
-
-const app = express();
-
-const ALLOWED_ORIGINS = new Set([
-  "https://adminfine.github.io",
-  "http://localhost:8080",
-  "http://127.0.0.1:8080",
-]);
-
-app.use((req, res, next) => {
-  const origin = req.headers.origin;
-  if (origin && ALLOWED_ORIGINS.has(origin)) {
-    res.setHeader("Access-Control-Allow-Origin", origin);
-    res.setHeader("Vary", "Origin");
-    res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
-    res.setHeader("Access-Control-Max-Age", "86400");
-  }
-  if (req.method === "OPTIONS") {
-    return res.status(204).end();
-  }
-  next();
-});
-
-app.use(express.json({ limit: "1mb" }));
-
-const requiredEnv = [
-  "FIREBASE_PROJECT_ID",
-  "FIREBASE_CLIENT_EMAIL",
-  "FIREBASE_PRIVATE_KEY",
-  "FIREBASE_DB_URL",
-  "BSC_RPC_URL",
-  "CUSTODY_ADDRESS",
-];
-
-const missingEnv = requiredEnv.filter((k) => !process.env[k] || !String(process.env[k]).trim());
-if (missingEnv.length) {
-  console.error("Missing required env vars:", missingEnv.join(", "));
-  process.exit(1);
-}
-
-if (!admin.apps.length) {
-  admin.initializeApp({
-    credential: admin.credential.cert({
-      projectId: process.env.FIREBASE_PROJECT_ID,
-      clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-      privateKey: process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, "\n"),
-    }),
-    databaseURL: process.env.FIREBASE_DB_URL,
-  });
-}
-
-const db = admin.database();
-const provider = new ethers.JsonRpcProvider(process.env.BSC_RPC_URL);
-const USDT_BSC = "0x55d398326f99059fF775485246999027B3197955";
-const ERC20_TRANSFER_TOPIC = ethers.id("Transfer(address,address,uint256)");
-const USDT_REF_INR = Number(process.env.USDT_INR_REF || 92.34);
-
-async function requireAuth(req, res, next) {
+// ==========================================
+// 1. P2P ADD DEPOSIT (BEP-20 USDT -> P2P Wallet)
+// ==========================================
+app.post("/api/p2p/deposit", async (req, res) => {
   try {
-    const authHeader = req.headers.authorization || "";
-    const match = authHeader.match(/^Bearer\s+(.+)$/i);
-    if (!match) return res.status(401).json({ error: "missing_bearer_token" });
-    const decoded = await admin.auth().verifyIdToken(match[1]);
-    req.user = decoded;
-    return next();
-  } catch {
-    return res.status(401).json({ error: "invalid_token" });
-  }
-}
-
-app.get("/health", (_req, res) => {
-  res.json({ ok: true, service: "swapx-backend" });
-});
-
-app.get("/api/p2p/orders", requireAuth, async (req, res, next) => {
-  try {
-    const uid = req.user.uid;
-    const [sellerSnap, buyerSnap] = await Promise.all([
-      db.ref("p2p_orders").orderByChild("sellerUid").equalTo(uid).once("value").catch(() => null),
-      db.ref("p2p_orders").orderByChild("buyerUid").equalTo(uid).once("value").catch(() => null),
-    ]);
-
-    const merged = new Map();
-    if (sellerSnap && buyerSnap) {
-      for (const snap of [sellerSnap, buyerSnap]) {
-        const val = snap.val() || {};
-        for (const [orderId, data] of Object.entries(val)) {
-          merged.set(orderId, { orderId, ...(data || {}) });
-        }
-      }
-    } else {
-      const fallbackSnap = await db.ref("p2p_orders").once("value");
-      const raw = fallbackSnap.val() || {};
-      for (const [orderId, data] of Object.entries(raw)) {
-        if (data?.buyerUid === uid || data?.sellerUid === uid) {
-          merged.set(orderId, { orderId, ...(data || {}) });
-        }
-      }
+    const { uid, txHash } = req.body;
+    if (!uid || !/^0x([A-Fa-f0-9]{64})$/.test(txHash || "")) {
+      return res.status(400).json({ error: "Valid uid and 0x txHash required" });
     }
 
-    res.json({ orders: Array.from(merged.values()) });
-  } catch (err) {
-    next(err);
-  }
-});
-
-app.post("/api/p2p/orders", requireAuth, async (req, res, next) => {
-  try {
-    const buyerUid = req.user.uid;
-    const { adId, amountInr, method = "UPI" } = req.body || {};
-    const numericInr = Number(amountInr);
-    if (!adId || !Number.isFinite(numericInr) || numericInr <= 0) {
-      return res.status(400).json({ error: "invalid_order_payload" });
-    }
-
-    const adSnap = await db.ref(`p2p_ads/${adId}`).once("value");
-    const ad = adSnap.val();
-    if (!ad || !ad.active) return res.status(404).json({ error: "ad_not_found" });
-    if (ad.sellerUid === buyerUid) return res.status(400).json({ error: "cannot_buy_own_ad" });
-    if (numericInr < Number(ad.minInr || 0) || numericInr > Number(ad.maxInr || Infinity)) {
-      return res.status(400).json({ error: "amount_out_of_range" });
-    }
-
-    const rateInr = Number((USDT_REF_INR * 1.1).toFixed(2));
-    const amountUsdt = Number((numericInr / rateInr).toFixed(6));
-    const orderRef = db.ref("p2p_orders").push();
-    const order = {
-      orderId: orderRef.key,
-      adId,
-      buyerUid,
-      sellerUid: ad.sellerUid,
-      amountInr: numericInr,
-      rateInr,
-      amountUsdt,
-      method,
-      status: "PENDING_PAYMENT",
-      createdAt: Date.now(),
-    };
-    await orderRef.set(order);
-    res.status(201).json({ order });
-  } catch (err) {
-    next(err);
-  }
-});
-
-app.post("/api/p2p/orders/:orderId/proof", requireAuth, async (req, res, next) => {
-  let reservedUtr = null;
-  try {
-    const uid = req.user.uid;
-    const { orderId } = req.params;
-    const { utr, screenshotUrl } = req.body || {};
-    if (!/^[0-9]{12}$/.test(String(utr || ""))) {
-      return res.status(400).json({ error: "invalid_utr" });
-    }
-    if (!/^https:\/\/.+/.test(String(screenshotUrl || ""))) {
-      return res.status(400).json({ error: "invalid_screenshot_url" });
-    }
-
-    const orderRef = db.ref(`p2p_orders/${orderId}`);
-    const orderSnap = await orderRef.once("value");
-    const order = orderSnap.val();
-    if (!order) return res.status(404).json({ error: "order_not_found" });
-    if (order.buyerUid !== uid) return res.status(403).json({ error: "forbidden" });
-    if (order.status !== "PENDING_PAYMENT") {
-      return res.status(409).json({ error: "invalid_order_status" });
-    }
-
-    const utrTx = await db.ref(`used_utrs/${utr}`).transaction((curr) => {
-      if (curr) return;
-      return { orderId, buyerUid: uid, usedAt: Date.now() };
+    // Idempotency lock so the same txHash cannot be credited twice
+    const lockRef = db.ref(`processed_tx_hashes/${txHash}`);
+    const lockTx = await lockRef.transaction((cur) => {
+      if (cur) return;
+      return { uid, type: "P2P_DEPOSIT", status: "LOCKED", ts: Date.now() };
     });
-    if (!utrTx.committed) {
-      return res.status(409).json({ error: "utr_already_used" });
+    if (!lockTx.committed) {
+      return res.status(409).json({ error: "This txHash has already been used" });
     }
-    reservedUtr = utr;
-
-    const claimTx = await orderRef.transaction((curr) => {
-      if (!curr) return curr;
-      if (curr.buyerUid !== uid || curr.status !== "PENDING_PAYMENT") return;
-      return {
-        ...curr,
-        status: "PAID_AWAITING_SELLER",
-        proof: { utr, screenshotUrl, submittedAt: Date.now() },
-      };
-    });
-    if (!claimTx.committed) {
-      await db.ref(`used_utrs/${utr}`).remove().catch(() => {});
-      return res.status(409).json({ error: "invalid_order_status" });
-    }
-
-    res.json({ ok: true, orderId, status: "PAID_AWAITING_SELLER" });
-  } catch (err) {
-    if (reservedUtr) {
-      await db.ref(`used_utrs/${reservedUtr}`).remove().catch(() => {});
-    }
-    next(err);
-  }
-});
-
-app.post("/api/p2p/orders/:orderId/release", requireAuth, async (req, res, next) => {
-  const { orderId } = req.params;
-  const orderRef = db.ref(`p2p_orders/${orderId}`);
-  let claimed = false;
-
-  try {
-    const uid = req.user.uid;
-    const orderSnap = await orderRef.once("value");
-    const order = orderSnap.val();
-    if (!order) return res.status(404).json({ error: "order_not_found" });
-    if (order.sellerUid !== uid) return res.status(403).json({ error: "seller_only" });
-    if (order.status !== "PAID_AWAITING_SELLER") {
-      return res.status(409).json({ error: "order_not_ready_for_release" });
-    }
-
-    const claimTx = await orderRef.transaction((curr) => {
-      if (!curr) return curr;
-      if (curr.sellerUid !== uid || curr.status !== "PAID_AWAITING_SELLER") return;
-      return { ...curr, status: "RELEASING", releasingAt: Date.now() };
-    });
-    if (!claimTx.committed) {
-      return res.status(409).json({ error: "order_not_ready_for_release" });
-    }
-    claimed = true;
-
-    const creditAmount = Number(order.amountUsdt || 0);
-    await db.ref(`wallets/${order.buyerUid}/usdt`).transaction((curr) => {
-      return Number(((Number(curr) || 0) + creditAmount).toFixed(6));
-    });
-    await orderRef.update({ status: "COMPLETED", releasedAt: Date.now() });
-
-    res.json({ ok: true, orderId, status: "COMPLETED", creditedUsdt: creditAmount });
-  } catch (err) {
-    if (claimed) {
-      await orderRef.update({ status: "PAID_AWAITING_SELLER" }).catch(() => {});
-    }
-    next(err);
-  }
-});
-
-app.post("/api/crypto/verify-deposit", requireAuth, async (req, res, next) => {
-  const uid = req.user.uid;
-  const txHash = String(req.body?.txHash || "").trim().toLowerCase();
-  let markerCreated = false;
-
-  try {
-    if (!/^0x[0-9a-f]{64}$/.test(txHash)) {
-      return res.status(400).json({ error: "invalid_tx_hash" });
-    }
-
-    const markerRef = db.ref(`processed_tx_hashes/${txHash}`);
-    const markerTx = await markerRef.transaction((curr) => {
-      if (curr) return;
-      return { uid, status: "pending", createdAt: Date.now() };
-    });
-    if (!markerTx.committed) {
-      return res.status(409).json({ error: "tx_already_processed" });
-    }
-    markerCreated = true;
 
     const receipt = await provider.getTransactionReceipt(txHash);
     if (!receipt || receipt.status !== 1) {
-      await markerRef.remove().catch(() => {});
-      return res.status(400).json({ error: "tx_not_confirmed" });
+      await lockRef.remove();
+      return res.status(400).json({ error: "Transaction failed or not confirmed yet" });
     }
 
     const latestBlock = await provider.getBlockNumber();
-    const confirmations = latestBlock - receipt.blockNumber + 1;
-    if (confirmations < 3) {
-      await markerRef.remove().catch(() => {});
-      return res.status(409).json({ error: "insufficient_confirmations", confirmations });
+    if (latestBlock - receipt.blockNumber < 3) {
+      await lockRef.remove();
+      return res.status(202).json({ error: "Waiting for 3 BSC confirmations" });
     }
 
-    const custodyLower = process.env.CUSTODY_ADDRESS.trim().toLowerCase();
-    let totalUsdt = 0;
-    for (const log of receipt.logs || []) {
-      if (
-        log.address?.toLowerCase() === USDT_BSC.toLowerCase() &&
-        log.topics?.[0] === ERC20_TRANSFER_TOPIC &&
-        log.topics?.length >= 3
-      ) {
-        const toAddr = "0x" + log.topics[2].slice(26).toLowerCase();
-        if (toAddr === custodyLower) {
-          totalUsdt += Number(ethers.formatUnits(log.data, 18));
+    const iface = new ethers.Interface(ERC20_ABI);
+    const decimals = await usdtContract.decimals();
+    let creditedUsdt = 0;
+
+    for (const log of receipt.logs) {
+      if (log.address.toLowerCase() !== USDT_CONTRACT) continue;
+      try {
+        const parsed = iface.parseLog(log);
+        if (
+          parsed?.name === "Transfer" &&
+          parsed.args.to.toLowerCase() === TREASURY_ADDRESS
+        ) {
+          creditedUsdt += Number(ethers.formatUnits(parsed.args.value, decimals));
         }
-      }
+      } catch {}
     }
 
-    if (totalUsdt <= 0) {
-      await markerRef.remove().catch(() => {});
-      return res.status(400).json({ error: "no_custody_usdt_transfer" });
+    if (creditedUsdt <= 0) {
+      await lockRef.remove();
+      return res.status(400).json({ error: "No USDT transfer to treasury found in txHash" });
     }
 
-    const creditedUsdt = Number(totalUsdt.toFixed(6));
-    await db.ref(`wallets/${uid}/usdt`).transaction((curr) => {
-      return Number(((Number(curr) || 0) + creditedUsdt).toFixed(6));
-    });
-    await markerRef.update({
-      status: "credited",
-      creditedUsdt,
-      verifiedAt: Date.now(),
+    // Credit P2P wallet atomically
+    const walletRef = db.ref(`p2p_wallets/${uid}/availableUsdt`);
+    await walletRef.transaction((bal) =>
+      Number((Number(bal || 0) + creditedUsdt).toFixed(6))
+    );
+
+    await lockRef.set({
+      uid,
+      type: "P2P_DEPOSIT",
+      amountUsdt: Number(creditedUsdt.toFixed(6)),
+      status: "COMPLETED",
+      ts: Date.now()
     });
 
-    res.json({ ok: true, txHash, confirmations, creditedUsdt });
+    await db.ref(`p2p_deposits/${uid}`).push({
+      txHash,
+      amountUsdt: Number(creditedUsdt.toFixed(6)),
+      network: "BEP-20",
+      status: "CREDITED",
+      createdAt: Date.now()
+    });
+
+    res.json({ ok: true, creditedUsdt: Number(creditedUsdt.toFixed(6)) });
   } catch (err) {
-    if (markerCreated) {
-      await db.ref(`processed_tx_hashes/${txHash}`).remove().catch(() => {});
-    }
-    next(err);
+    res.status(500).json({ error: err.message });
   }
 });
 
-app.use((err, _req, res, next) => {
-  console.error("Unhandled backend error:", err);
-  if (res.headersSent) return next(err);
-  res.status(500).json({ error: err?.message || "internal_error" });
-});
+// ==========================================
+// 2. P2P CREATE ORDER (BUY / SELL with Escrow Lock)
+// ==========================================
+app.post("/api/p2p/orders/create", async (req, res) => {
+  try {
+    const { uid, side, amountUsdt, upiId, paymentMethod } = req.body;
+    const amt = Number(amountUsdt);
 
-const PORT = process.env.PORT || 10000;
-app.listen(PORT, () => {
-  console.log(`SwapX backend listening on port ${PORT}`);
+    if (!uid || !["BUY", "SELL"].includes(side) || !Number.isFinite(amt) || amt < 1) {
+      return res.status(400).json({ error: "Valid uid, side (BUY/SELL), and amountUsdt (>= 1) required" });
+    }
+    if (side === "SELL" && (!upiId || !upiId.includes("@"))) {
+      return res.status(400).json({ error: "Valid UPI ID required to create a SELL order" });
+    }
+
+    // Fetch server-side rate & hidden spread rules (+10% buy, -3% sell)
+    const cfgSnap = await db.ref("config/usdtInrRate").once("value");
+    const baseRate = Number(cfgSnap.val() || 92.34);
+    const effectiveRate =
+      side === "BUY"
+        ? Number((baseRate * 1.10).toFixed(2))
+        : Number((baseRate * 0.97).toFixed(2));
+    const totalInr = Number((amt * effectiveRate).toFixed(2));
+
+    // If SELL order, lock USDT from seller's available P2P balance into escrow
+    if (side === "SELL") {
+      const walletRef = db.ref(`p2p_wallets/${uid}`);
+      const lockRes = await walletRef.transaction((w) => {
+        const current = w || { availableUsdt: 0, lockedUsdt: 0 };
+        if (Number(current.availableUsdt || 0) < amt) return; // Abort if insufficient
+        return {
+          availableUsdt: Number((Number(current.availableUsdt) - amt).toFixed(6)),
+          lockedUsdt: Number((Number(current.lockedUsdt || 0) + amt).toFixed(6))
+        };
+      });
+      if (!lockRes.committed) {
+        return res.status(400).json({ error: "Insufficient P2P USDT balance. Add deposit first." });
+      }
+    }
+
+    const orderRef = db.ref("p2p_orders").push();
+    const order = {
+      orderId: orderRef.key,
+      creatorUid: uid,
+      side, // "BUY" or "SELL"
+      asset: "USDT",
+      amountUsdt: Number(amt.toFixed(6)),
+      effectiveRate,
+      totalInr,
+      paymentMethod: paymentMethod || "UPI",
+      upiId: side === "SELL" ? upiId.trim() : "",
+      escrowLocked: side === "SELL",
+      status: "OPEN",
+      createdAt: Date.now()
+    };
+
+    await orderRef.set(order);
+    res.json({ ok: true, order });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
