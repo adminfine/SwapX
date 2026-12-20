@@ -217,9 +217,15 @@
         return;
       }
       authStatus.textContent = `Signed in as ${user.email || user.uid} (UID: ${user.uid})`;
-      walletUnsub = onValue(ref(db, `wallets/${user.uid}/usdt`), snap => {
-        authStatus.textContent = `Signed in: ${user.email || user.uid} | Wallet USDT: ${snap.val() ?? 0}`;
-      });
+      walletUnsub = onValue(
+        ref(db, `wallets/${user.uid}/usdt`),
+        (snap) => {
+          authStatus.textContent = `Signed in: ${user.email || user.uid} | Wallet USDT: ${snap.val() ?? 0}`;
+        },
+        (err) => {
+          log("Wallet listener error", { error: err.message });
+        }
+      );
       await loadOrders();
     });
   </script>
