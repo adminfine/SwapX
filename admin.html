@@ -13,7 +13,6 @@
       --muted: #93a4bc;
       --accent: #22c55e;
       --warn: #f59e0b;
-      --danger: #ef4444;
       --border: #263246;
     }
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
@@ -22,7 +21,7 @@
     .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
     h1, h2 { margin: 0 0 12px; font-size: 18px; }
     .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-    input, button, select {
+    input, button {
       background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
       border-radius: 8px; padding: 10px 12px; font-size: 14px;
     }
@@ -45,11 +44,11 @@
       <h1>SwapX Admin Console</h1>
       <div class="muted" id="authStatus">Signed out</div>
       <div class="row" style="margin-top:10px;">
-        <input id="email" type="email" placeholder="Seller / Admin Email" />
-        <input id="password" type="password" placeholder="Password" />
-        <button class="primary" id="loginBtn">Sign In</button>
-        <button id="logoutBtn">Sign Out</button>
-        <button id="refreshBtn">Refresh Orders</button>
+        <input id="email" type="email" placeholder="Seller / Admin Email" autocomplete="username" />
+        <input id="password" type="password" placeholder="Password" autocomplete="current-password" />
+        <button class="primary" id="loginBtn" type="button">Sign In</button>
+        <button id="logoutBtn" type="button">Sign Out</button>
+        <button id="refreshBtn" type="button">Refresh Orders</button>
       </div>
     </div>
 
@@ -57,7 +56,7 @@
       <h2>Verify BEP-20 Deposit (Idempotent)</h2>
       <div class="row">
         <input id="txHash" type="text" placeholder="0x... 66-char BSC USDT txHash" />
-        <button class="warn" id="verifyTxBtn">Verify & Credit</button>
+        <button class="warn" id="verifyTxBtn" type="button">Verify & Credit</button>
       </div>
     </div>
 
@@ -83,21 +82,27 @@
 
     const API_BASE = "https://swapx-75ig.onrender.com";
 
-    // Replace with your SwapX Firebase web config (public client keys only)
     const firebaseConfig = {
-      apiKey: "YOUR_FIREBASE_WEB_API_KEY",
+      apiKey: "AIzaSyDVDOtTrFy72gjy5sx7RHfcIMwXKQV6So8",
       authDomain: "swapx-33b6c.firebaseapp.com",
       databaseURL: "https://swapx-33b6c-default-rtdb.firebaseio.com",
-      projectId: "swapx-33b6c"
+      projectId: "swapx-33b6c",
+      storageBucket: "swapx-33b6c.firebasestorage.app",
+      messagingSenderId: "54430158280",
+      appId: "1:54430158280:web:f619e9985dbdbbd01704fd"
     };
 
     const app = initializeApp(firebaseConfig);
     const auth = getAuth(app);
     const db = getDatabase(app);
 
+    const emailInput = document.getElementById("email");
+    const passwordInput = document.getElementById("password");
+    const txHashInput = document.getElementById("txHash");
     const logBox = document.getElementById("logBox");
     const ordersList = document.getElementById("ordersList");
     const authStatus = document.getElementById("authStatus");
+    let walletUnsub = null;
 
     const log = (msg, data) => {
       const line = `[${new Date().toLocaleTimeString()}] ${msg}` + (data ? `\n${JSON.stringify(data, null, 2)}` : "");
@@ -122,9 +127,14 @@
     }
 
     async function loadOrders() {
+      const user = auth.currentUser;
+      if (!user) {
+        log("Load orders skipped", { error: "Not signed in" });
+        return;
+      }
       try {
         const { orders = [] } = await api("/api/p2p/orders");
-        const uid = auth.currentUser?.uid;
+        const uid = user.uid;
         const sellerOrders = orders.filter(o => o.sellerUid === uid);
         if (!sellerOrders.length) {
           ordersList.innerHTML = `<div class="muted">No seller orders yet for UID ${uid}.</div>`;
@@ -134,15 +144,15 @@
           <div class="order">
             <div class="row" style="justify-content:space-between;">
               <strong>Order ${o.orderId || o.id}</strong>
-              <span class="status ${o.status}">${o.status}</span>
+              <span class="status ${o.status || ""}">${o.status || "UNKNOWN"}</span>
             </div>
             <div class="muted" style="margin-top:6px;">
               ₹${o.amountInr} → ${o.amountUsdt} USDT @ ₹${o.rateInr} | Method: ${o.method || "UPI"}
             </div>
-            ${o.proof ? `<div class="muted" style="margin-top:4px;">UTR: <strong>${o.proof.utr}</strong> | Proof: <a href="${o.proof.screenshotUrl}" target="_blank" style="color:#60a5fa;">Open</a></div>` : ""}
+            ${o.proof ? `<div class="muted" style="margin-top:4px;">UTR: <strong>${o.proof.utr}</strong> | Proof: <a href="${o.proof.screenshotUrl}" target="_blank" rel="noopener noreferrer" style="color:#60a5fa;">Open</a></div>` : ""}
             <div class="row" style="margin-top:10px;">
               ${o.status === "PAID_AWAITING_SELLER"
-                ? `<button class="primary" data-release="${o.orderId || o.id}">Release Escrow</button>`
+                ? `<button class="primary" type="button" data-release="${o.orderId || o.id}">Release Escrow</button>`
                 : `<span class="muted">No release action available</span>`}
             </div>
           </div>
@@ -169,16 +179,17 @@
 
     document.getElementById("loginBtn").onclick = async () => {
       try {
-        await signInWithEmailAndPassword(auth, email.value.trim(), password.value);
+        await signInWithEmailAndPassword(auth, emailInput.value.trim(), passwordInput.value);
       } catch (err) {
         log("Sign-in failed", { error: err.message });
       }
     };
+
     document.getElementById("logoutBtn").onclick = () => signOut(auth);
     document.getElementById("refreshBtn").onclick = loadOrders;
 
     document.getElementById("verifyTxBtn").onclick = async () => {
-      const txHash = document.getElementById("txHash").value.trim();
+      const txHash = txHashInput.value.trim();
       try {
         const out = await api("/api/crypto/verify-deposit", {
           method: "POST",
@@ -191,13 +202,17 @@
     };
 
     onAuthStateChanged(auth, async (user) => {
+      if (walletUnsub) {
+        walletUnsub();
+        walletUnsub = null;
+      }
       if (!user) {
         authStatus.textContent = "Signed out";
         ordersList.innerHTML = `<div class="muted">Sign in to load orders from Render.</div>`;
         return;
       }
       authStatus.textContent = `Signed in as ${user.email || user.uid} (UID: ${user.uid})`;
-      onValue(ref(db, `wallets/${user.uid}/usdt`), snap => {
+      walletUnsub = onValue(ref(db, `wallets/${user.uid}/usdt`), snap => {
         authStatus.textContent = `Signed in: ${user.email || user.uid} | Wallet USDT: ${snap.val() ?? 0}`;
       });
       await loadOrders();
