@@ -42,13 +42,13 @@
   <div class="wrap">
     <div class="card">
       <h1>SwapX Admin Console</h1>
-      <div class="muted" id="authStatus">Signed out</div>
+      <div class="muted" id="authStatus">Checking session...</div>
       <div class="row" style="margin-top:10px;">
         <input id="email" type="email" placeholder="Seller / Admin Email" autocomplete="username" />
         <input id="password" type="password" placeholder="Password" autocomplete="current-password" />
         <button class="primary" id="loginBtn" type="button">Sign In</button>
-        <button id="logoutBtn" type="button">Sign Out</button>
-        <button id="refreshBtn" type="button">Refresh Orders</button>
+        <button id="logoutBtn" type="button" style="display:none;">Sign Out</button>
+        <button id="refreshBtn" type="button" style="display:none;">Refresh Orders</button>
       </div>
     </div>
 
@@ -98,16 +98,39 @@
 
     const emailInput = document.getElementById("email");
     const passwordInput = document.getElementById("password");
+    const loginBtn = document.getElementById("loginBtn");
+    const logoutBtn = document.getElementById("logoutBtn");
+    const refreshBtn = document.getElementById("refreshBtn");
     const txHashInput = document.getElementById("txHash");
     const logBox = document.getElementById("logBox");
     const ordersList = document.getElementById("ordersList");
     const authStatus = document.getElementById("authStatus");
     let walletUnsub = null;
+    let currentWalletUsdt = 0;
 
     const log = (msg, data) => {
       const line = `[${new Date().toLocaleTimeString()}] ${msg}` + (data ? `\n${JSON.stringify(data, null, 2)}` : "");
       logBox.textContent = `${line}\n\n${logBox.textContent}`.slice(0, 8000);
     };
+
+    function renderAuthHeader(user) {
+      if (!user) {
+        authStatus.textContent = "Signed out";
+        emailInput.style.display = "";
+        passwordInput.style.display = "";
+        loginBtn.style.display = "";
+        logoutBtn.style.display = "none";
+        refreshBtn.style.display = "none";
+        return;
+      }
+      authStatus.textContent = `Signed in: ${user.email || user.uid} (UID: ${user.uid}) | Wallet USDT: ${currentWalletUsdt}`;
+      emailInput.style.display = "none";
+      passwordInput.style.display = "none";
+      passwordInput.value = "";
+      loginBtn.style.display = "none";
+      logoutBtn.style.display = "";
+      refreshBtn.style.display = "";
+    }
 
     async function api(path, options = {}) {
       const user = auth.currentUser;
@@ -134,9 +157,10 @@
     async function loadOrders() {
       const user = auth.currentUser;
       if (!user) {
-        log("Load orders skipped", { error: "Not signed in" });
+        ordersList.innerHTML = `<div class="muted">Sign in to load orders from Render.</div>`;
         return;
       }
+      ordersList.innerHTML = `<div class="muted">Loading seller orders from Render...</div>`;
       try {
         const { orders = [] } = await api("/api/p2p/orders");
         const uid = user.uid;
@@ -178,11 +202,12 @@
           });
         });
       } catch (err) {
+        ordersList.innerHTML = `<div class="muted">Could not load orders (${err.message}). Check Activity Log.</div>`;
         log("Load orders failed", { error: err.message });
       }
     }
 
-    document.getElementById("loginBtn").onclick = async () => {
+    loginBtn.onclick = async () => {
       try {
         await signInWithEmailAndPassword(auth, emailInput.value.trim(), passwordInput.value);
       } catch (err) {
@@ -190,8 +215,8 @@
       }
     };
 
-    document.getElementById("logoutBtn").onclick = () => signOut(auth);
-    document.getElementById("refreshBtn").onclick = loadOrders;
+    logoutBtn.onclick = () => signOut(auth);
+    refreshBtn.onclick = loadOrders;
 
     document.getElementById("verifyTxBtn").onclick = async () => {
       const txHash = txHashInput.value.trim();
@@ -211,21 +236,25 @@
         walletUnsub();
         walletUnsub = null;
       }
+      currentWalletUsdt = 0;
+      renderAuthHeader(user);
+
       if (!user) {
-        authStatus.textContent = "Signed out";
         ordersList.innerHTML = `<div class="muted">Sign in to load orders from Render.</div>`;
         return;
       }
-      authStatus.textContent = `Signed in as ${user.email || user.uid} (UID: ${user.uid})`;
+
       walletUnsub = onValue(
         ref(db, `wallets/${user.uid}/usdt`),
         (snap) => {
-          authStatus.textContent = `Signed in: ${user.email || user.uid} | Wallet USDT: ${snap.val() ?? 0}`;
+          currentWalletUsdt = snap.val() ?? 0;
+          renderAuthHeader(auth.currentUser);
         },
         (err) => {
           log("Wallet listener error", { error: err.message });
         }
       );
+
       await loadOrders();
     });
   </script>
