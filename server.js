@@ -79,12 +79,30 @@ app.get("/health", (_req, res) => {
 app.get("/api/p2p/orders", requireAuth, async (req, res, next) => {
   try {
     const uid = req.user.uid;
-    const snap = await db.ref("p2p_orders").once("value");
-    const raw = snap.val() || {};
-    const orders = Object.entries(raw)
-      .map(([orderId, value]) => ({ orderId, ...(value || {}) }))
-      .filter((o) => o.buyerUid === uid || o.sellerUid === uid);
-    res.json({ orders });
+    const [sellerSnap, buyerSnap] = await Promise.all([
+      db.ref("p2p_orders").orderByChild("sellerUid").equalTo(uid).once("value").catch(() => null),
+      db.ref("p2p_orders").orderByChild("buyerUid").equalTo(uid).once("value").catch(() => null),
+    ]);
+
+    const merged = new Map();
+    if (sellerSnap && buyerSnap) {
+      for (const snap of [sellerSnap, buyerSnap]) {
+        const val = snap.val() || {};
+        for (const [orderId, data] of Object.entries(val)) {
+          merged.set(orderId, { orderId, ...(data || {}) });
+        }
+      }
+    } else {
+      const fallbackSnap = await db.ref("p2p_orders").once("value");
+      const raw = fallbackSnap.val() || {};
+      for (const [orderId, data] of Object.entries(raw)) {
+        if (data?.buyerUid === uid || data?.sellerUid === uid) {
+          merged.set(orderId, { orderId, ...(data || {}) });
+        }
+      }
+    }
+
+    res.json({ orders: Array.from(merged.values()) });
   } catch (err) {
     next(err);
   }
@@ -130,6 +148,7 @@ app.post("/api/p2p/orders", requireAuth, async (req, res, next) => {
 });
 
 app.post("/api/p2p/orders/:orderId/proof", requireAuth, async (req, res, next) => {
+  let reservedUtr = null;
   try {
     const uid = req.user.uid;
     const { orderId } = req.params;
@@ -151,28 +170,44 @@ app.post("/api/p2p/orders/:orderId/proof", requireAuth, async (req, res, next) =
     }
 
     const utrTx = await db.ref(`used_utrs/${utr}`).transaction((curr) => {
-      if (curr) return; // abort if already used
+      if (curr) return;
       return { orderId, buyerUid: uid, usedAt: Date.now() };
     });
     if (!utrTx.committed) {
       return res.status(409).json({ error: "utr_already_used" });
     }
+    reservedUtr = utr;
 
-    await orderRef.update({
-      status: "PAID_AWAITING_SELLER",
-      proof: { utr, screenshotUrl, submittedAt: Date.now() },
+    const claimTx = await orderRef.transaction((curr) => {
+      if (!curr) return curr;
+      if (curr.buyerUid !== uid || curr.status !== "PENDING_PAYMENT") return;
+      return {
+        ...curr,
+        status: "PAID_AWAITING_SELLER",
+        proof: { utr, screenshotUrl, submittedAt: Date.now() },
+      };
     });
+    if (!claimTx.committed) {
+      await db.ref(`used_utrs/${utr}`).remove().catch(() => {});
+      return res.status(409).json({ error: "invalid_order_status" });
+    }
+
     res.json({ ok: true, orderId, status: "PAID_AWAITING_SELLER" });
   } catch (err) {
+    if (reservedUtr) {
+      await db.ref(`used_utrs/${reservedUtr}`).remove().catch(() => {});
+    }
     next(err);
   }
 });
 
 app.post("/api/p2p/orders/:orderId/release", requireAuth, async (req, res, next) => {
+  const { orderId } = req.params;
+  const orderRef = db.ref(`p2p_orders/${orderId}`);
+  let claimed = false;
+
   try {
     const uid = req.user.uid;
-    const { orderId } = req.params;
-    const orderRef = db.ref(`p2p_orders/${orderId}`);
     const orderSnap = await orderRef.once("value");
     const order = orderSnap.val();
     if (!order) return res.status(404).json({ error: "order_not_found" });
@@ -181,43 +216,61 @@ app.post("/api/p2p/orders/:orderId/release", requireAuth, async (req, res, next)
       return res.status(409).json({ error: "order_not_ready_for_release" });
     }
 
+    const claimTx = await orderRef.transaction((curr) => {
+      if (!curr) return curr;
+      if (curr.sellerUid !== uid || curr.status !== "PAID_AWAITING_SELLER") return;
+      return { ...curr, status: "RELEASING", releasingAt: Date.now() };
+    });
+    if (!claimTx.committed) {
+      return res.status(409).json({ error: "order_not_ready_for_release" });
+    }
+    claimed = true;
+
     const creditAmount = Number(order.amountUsdt || 0);
     await db.ref(`wallets/${order.buyerUid}/usdt`).transaction((curr) => {
       return Number(((Number(curr) || 0) + creditAmount).toFixed(6));
     });
     await orderRef.update({ status: "COMPLETED", releasedAt: Date.now() });
+
     res.json({ ok: true, orderId, status: "COMPLETED", creditedUsdt: creditAmount });
   } catch (err) {
+    if (claimed) {
+      await orderRef.update({ status: "PAID_AWAITING_SELLER" }).catch(() => {});
+    }
     next(err);
   }
 });
 
 app.post("/api/crypto/verify-deposit", requireAuth, async (req, res, next) => {
+  const uid = req.user.uid;
+  const txHash = String(req.body?.txHash || "").trim().toLowerCase();
+  let markerCreated = false;
+
   try {
-    const uid = req.user.uid;
-    const txHash = String(req.body?.txHash || "").trim().toLowerCase();
     if (!/^0x[0-9a-f]{64}$/.test(txHash)) {
       return res.status(400).json({ error: "invalid_tx_hash" });
     }
 
-    const markerTx = await db.ref(`processed_tx_hashes/${txHash}`).transaction((curr) => {
+    const markerRef = db.ref(`processed_tx_hashes/${txHash}`);
+    const markerTx = await markerRef.transaction((curr) => {
       if (curr) return;
       return { uid, status: "pending", createdAt: Date.now() };
     });
     if (!markerTx.committed) {
       return res.status(409).json({ error: "tx_already_processed" });
     }
+    markerCreated = true;
 
     const receipt = await provider.getTransactionReceipt(txHash);
     if (!receipt || receipt.status !== 1) {
-      await db.ref(`processed_tx_hashes/${txHash}`).remove();
+      await markerRef.remove().catch(() => {});
       return res.status(400).json({ error: "tx_not_confirmed" });
     }
 
     const latestBlock = await provider.getBlockNumber();
     const confirmations = latestBlock - receipt.blockNumber + 1;
     if (confirmations < 3) {
-      await db.ref(`processed_tx_hashes/${txHash}`).remove();
+      await markerRef.remove().catch(() => {});
       return res.status(409).json({ error: "insufficient_confirmations", confirmations });
     }
 
@@ -237,7 +290,7 @@ app.post("/api/crypto/verify-deposit", requireAuth, async (req, res, next) => {
     }
 
     if (totalUsdt <= 0) {
-      await db.ref(`processed_tx_hashes/${txHash}`).remove();
+      await markerRef.remove().catch(() => {});
       return res.status(400).json({ error: "no_custody_usdt_transfer" });
     }
 
@@ -245,7 +298,7 @@ app.post("/api/crypto/verify-deposit", requireAuth, async (req, res, next) => {
     await db.ref(`wallets/${uid}/usdt`).transaction((curr) => {
       return Number(((Number(curr) || 0) + creditedUsdt).toFixed(6));
     });
-    await db.ref(`processed_tx_hashes/${txHash}`).update({
+    await markerRef.update({
       status: "credited",
       creditedUsdt,
       verifiedAt: Date.now(),
@@ -253,6 +306,9 @@ app.post("/api/crypto/verify-deposit", requireAuth, async (req, res, next) => {
 
     res.json({ ok: true, txHash, confirmations, creditedUsdt });
   } catch (err) {
+    if (markerCreated) {
+      await db.ref(`processed_tx_hashes/${txHash}`).remove().catch(() => {});
+    }
     next(err);
   }
 });
