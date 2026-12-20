@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SwapX — BetX Live P2P</title>
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; background: #0b0e11; color: #eaecef; }
+    .bar { display: flex; justify-content: space-between; align-items: center; padding: 14px 18px; background: #161a1e; border-bottom: 1px solid #2b3139; }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 18px; }
+    .tag { font-size: 11px; color: #f0b90b; background: rgba(240,185,11,0.14); padding: 2px 6px; border-radius: 5px; }
+    .wrap { max-width: 1080px; margin: 18px auto; padding: 0 14px; }
+    .card { background: #161a1e; border: 1px solid #2b3139; border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+    .row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+    button { border: 0; border-radius: 8px; padding: 9px 14px; font-weight: 700; cursor: pointer; }
+    .buy { background: #0ecb81; color: #0b0e11; }
+    .sell { background: #f6465d; color: #fff; }
+    .gold { background: #f0b90b; color: #0b0e11; }
+    input, select { background: #0b0e11; color: #eaecef; border: 1px solid #2b3139; border-radius: 8px; padding: 8px 10px; }
+    .muted { color: #848e9c; font-size: 13px; }
+    img { max-width: 100%; max-height: 220px; border-radius: 8px; margin-top: 8px; display: none; }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <div class="brand">SwapX <span class="tag">BetX P2P</span></div>
+    <div class="row">
+      <span id="authStatus" class="muted">Not signed in</span>
+      <strong id="walletBalanceDisplay">0.00 USDT</strong>
+    </div>
+  </div>
+
+  <div class="wrap">
+    <div class="card row">
+      <div class="row">
+        <button id="sideBuyBtn" class="buy">Buy</button>
+        <button id="sideSellBtn" class="sell">Sell</button>
+        <input id="fiatInput" type="number" min="100" placeholder="Amount INR" value="1000" />
+        <select id="paySelect"><option value="UPI">UPI</option><option value="IMPS">IMPS</option></select>
+      </div>
+      <span class="muted">SwapX Vault • Buy: 0.00 INR fee • Sell: seller fee applied on server</span>
+    </div>
+
+    <div id="adsList"></div>
+
+    <div class="card" id="escrowPanel" style="display:none;">
+      <div class="row">
+        <strong id="escrowTitle">SwapX Vault Order</strong>
+        <span class="muted" id="escrowStatus"></span>
+      </div>
+      <p class="muted" id="escrowMeta"></p>
+
+      <div id="buyerProofBox" style="display:none; margin-top:10px;">
+        <input id="utrInput" maxlength="12" placeholder="12-digit UTR" />
+        <input id="proofFile" type="file" accept="image/*" />
+        <button class="gold" id="submitProofBtn">Submit Proof</button>
+      </div>
+
+      <div id="proofDisplay" style="margin-top:10px;">
+        <div class="muted" id="proofUtrText"></div>
+        <img id="proofImg" alt="Payment proof" />
+      </div>
+
+      <div class="row" style="margin-top:12px;">
+        <button class="buy" id="releaseBtn" style="display:none;">Release Escrow (Seller Only)</button>
+        <input id="txHashInput" placeholder="Optional BEP-20 0x... txHash" style="flex:1; min-width:220px;" />
+        <button class="gold" id="verifyTxBtn">Verify BEP-20 Deposit</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-app.js";
+    import { getAuth, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-auth.js";
+    import { getDatabase, ref, onValue } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-database.js";
+    import { getStorage, ref as sRef, uploadBytes, getDownloadURL } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-storage.js";
+
+    const API_BASE = "https://api.yourdomain.com";
+    const app = initializeApp({ /* YOUR_FIREBASE_CONFIG */ });
+    const auth = getAuth(app);
+    const db = getDatabase(app);
+    const storage = getStorage(app);
+
+    let side = "BUY";
+    let currentUser = null;
+    let activeOrderId = null;
+
+    const $ = (id) => document.getElementById(id);
+    $("sideBuyBtn").onclick = () => { side = "BUY"; };
+    $("sideSellBtn").onclick = () => { side = "SELL"; };
+
+    async function api(path, body) {
+      if (!currentUser) throw new Error("Sign in required");
+      const token = await currentUser.getIdToken();
+      const res = await fetch(`${API_BASE}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Request failed");
+      return data;
+    }
+
+    function watchOrder(orderId) {
+      activeOrderId = orderId;
+      onValue(ref(db, `p2p_orders/${orderId}`), (snap) => {
+        const o = snap.val();
+        if (!o || !currentUser) return;
+        $("escrowPanel").style.display = "block";
+        $("escrowTitle").textContent = `SwapX ${o.side} ${o.cryptoAmount} ${o.coin} (#${o.orderId})`;
+        $("escrowStatus").textContent = o.status;
+        $("escrowMeta").textContent = `INR: ₹${o.amountInr} | Fee: ₹${o.feeInr} | Rate: ₹${o.unitPrice}`;
+
+        const isBuyer = o.buyerUid === currentUser.uid;
+        const isSeller = o.sellerUid === currentUser.uid;
+        $("buyerProofBox").style.display = isBuyer && o.status === "PENDING_PAYMENT" ? "block" : "none";
+        $("releaseBtn").style.display = isSeller && o.status === "PAID_AWAITING_SELLER" ? "inline-block" : "none";
+
+        if (o.utr) $("proofUtrText").textContent = `UTR: ${o.utr}`;
+        if (o.screenshotUrl) { $("proofImg").src = o.screenshotUrl; $("proofImg").style.display = "block"; }
+      });
+    }
+
+    onAuthStateChanged(auth, (user) => {
+      currentUser = user;
+      $("authStatus").textContent = user ? user.uid.slice(0, 8) : "Not signed in";
+      if (!user) return;
+
+      onValue(ref(db, `wallets/${user.uid}/USDT`), (snap) => {
+        $("walletBalanceDisplay").textContent = `${Number(snap.val() || 0).toFixed(2)} USDT`;
+      });
+
+      onValue(ref(db, "p2p_ads"), (snap) => {
+        const ads = snap.val() || {};
+        $("adsList").innerHTML = "";
+        Object.entries(ads).forEach(([adId, ad]) => {
+          if (!ad.active) return;
+          const div = document.createElement("div");
+          div.className = "card row";
+          div.innerHTML = `<div><strong>${ad.merchantName}</strong><div class="muted">Limit ₹${ad.minInr}–₹${ad.maxInr}</div></div>`;
+          const btn = document.createElement("button");
+          btn.className = side === "BUY" ? "buy" : "sell";
+          btn.textContent = `${side} ${ad.coin}`;
+          btn.onclick = async () => {
+            const order = await api("/api/p2p/orders", {
+              adId,
+              side,
+              coin: ad.coin,
+              fiatAmount: Number($("fiatInput").value),
+              paymentMethod: $("paySelect").value,
+            });
+            watchOrder(order.orderId);
+          };
+          div.appendChild(btn);
+          $("adsList").appendChild(div);
+        });
+      });
+    });
+
+    $("submitProofBtn").onclick = async () => {
+      const utr = $("utrInput").value.trim();
+      const file = $("proofFile").files?.[0];
+      if (!activeOrderId || !/^\d{12}$/.test(utr) || !file) return alert("Enter 12-digit UTR and image.");
+      const path = `p2p_proofs/${activeOrderId}/${currentUser.uid}_${Date.now()}`;
+      const snap = await uploadBytes(sRef(storage, path), file);
+      const screenshotUrl = await getDownloadURL(snap.ref);
+      await api(`/api/p2p/orders/${activeOrderId}/proof`, { utr, screenshotUrl });
+    };
+
+    $("releaseBtn").onclick = async () => {
+      if (!activeOrderId) return;
+      await api(`/api/p2p/orders/${activeOrderId}/release`, {});
+    };
+
+    $("verifyTxBtn").onclick = async () => {
+      const txHash = $("txHashInput").value.trim();
+      if (!activeOrderId || !txHash) return alert("Enter order and txHash.");
+      await api("/api/crypto/verify-deposit", { orderId: activeOrderId, txHash });
+    };
+  </script>
+</body>
+</html>
