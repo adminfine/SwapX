@@ -113,14 +113,19 @@
       const user = auth.currentUser;
       if (!user) throw new Error("Not signed in");
       const token = await user.getIdToken();
-      const res = await fetch(`${API_BASE}${path}`, {
-        ...options,
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-          ...(options.headers || {})
-        }
-      });
+      let res;
+      try {
+        res = await fetch(`${API_BASE}${path}`, {
+          ...options,
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+            ...(options.headers || {})
+          }
+        });
+      } catch (networkErr) {
+        throw new Error(`${networkErr.name}: ${networkErr.message || "Failed to fetch"}`);
+      }
       const json = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(`${res.status}: ${json.error || "request_failed"}`);
       return json;
